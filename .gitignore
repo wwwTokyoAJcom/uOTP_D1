@@ -10,3 +10,6 @@ dashboard/node_modules/
 coverage/
 *.log
 .DS_Store
+
+# Local-only documents (not versioned)
+docs/
