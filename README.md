@@ -137,17 +137,6 @@ node scripts/concurrency-check.mjs --self-test
 BASE_URL=https://<staging-host> API_KEY=sk_project_... node scripts/concurrency-check.mjs --regenerate
 ```
 
-## 배포 현황
-
-| 환경 | URL | D1 |
-|---|---|---|
-| production | https://otp.unisys.dev | `otp-service-db-prod` |
-| staging | https://otp-staging.unisys.dev | `otp-service-db-staging` |
-
-공개 체험 페이지: https://otp-staging.unisys.dev/demo/ (staging 전용, 프로젝트 `uOTP Demo`. `DEMO_PROJECT_ID`가 비어 있는 환경에서는 404).
-
-시크릿 원본은 `~/.uotp-secrets/otp-service-<env>.env` (권한 600, 저장소 밖). 관리 Console: https://otp.unisys.dev/admin/ (Cloudflare Access `calm-wind-aaad`, 허용 이메일은 Zero Trust → Access 제어 → 정책 `uotp-admins`에서 관리).
-
 ## 배포 (staging / production)
 
 아래 작업은 실제 Cloudflare 계정 리소스를 만들거나 변경한다. 환경별로 D1·시크릿·도메인을 분리한다.
