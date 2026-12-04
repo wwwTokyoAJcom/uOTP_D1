@@ -20,7 +20,7 @@ flowchart LR
         APP["사용자 인증 앱<br/>(Google Authenticator 등)"]
     end
 
-    subgraph Edge["Cloudflare Edge (unisys.dev 존)"]
+    subgraph Edge["Cloudflare Edge (커스텀 도메인 존)"]
         WAF["WAF Rate Limiting<br/>uotp-api-per-ip"]
         ACCESS["Cloudflare Access<br/>앱: uOTP Admin Console<br/>정책: uotp-admins"]
     end
@@ -59,8 +59,8 @@ flowchart LR
 
 | 환경 | 호스트 | D1 | 비고 |
 |---|---|---|---|
-| production | `otp.unisys.dev` | `otp-service-db-prod` | `/demo/` 비활성(404) |
-| staging | `otp-staging.unisys.dev` | `otp-service-db-staging` | `/demo/` 공개, 부하·동시성 테스트용 |
+| production | `<production-host>` | `otp-service-db-prod` | `/demo/` 비활성(404) |
+| staging | `<staging-host>` | `otp-service-db-staging` | `/demo/` 공개, 부하·동시성 테스트용 |
 
 두 환경은 Worker 설정, D1, 시크릿을 분리하고 Access 앱 하나를 공유한다. `workers.dev`는 꺼져 있어 모든 트래픽이 커스텀 도메인의 WAF와 Access를 거친다.
 
