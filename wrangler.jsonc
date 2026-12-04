@@ -1,0 +1,91 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "otp-service",
+  "main": "src/index.ts",
+  // Must not exceed the date supported by the installed workerd runtime.
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "observability": { "enabled": true },
+  "triggers": { "crons": ["0 3 * * *"] },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    // Every request hits the Worker first so /admin/* is behind admin auth.
+    "run_worker_first": true
+  },
+  // Top-level = local development (wrangler dev). Admin auth stays ON here so an accidental
+  // deploy without --env is never unprotected; set ADMIN_AUTH_DISABLED=true in .dev.vars locally.
+  "vars": {
+    "OTP_CURRENT_KEY_VERSION": "1",
+    "ADMIN_AUTH_DISABLED": "false",
+    "ACCESS_TEAM_DOMAIN": "https://calm-wind-aaad.cloudflareaccess.com",
+    "ACCESS_AUD": "",
+    "DEMO_PROJECT_ID": ""
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "otp-service-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "ratelimits": [
+    { "name": "API_RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 600, "period": 60 } },
+    { "name": "DEMO_RATE_LIMITER", "namespace_id": "1005", "simple": { "limit": 1000, "period": 60 } }
+  ],
+  "env": {
+    "staging": {
+      // Custom domain only, so traffic always passes the zone's WAF / Access.
+      "workers_dev": false,
+      "routes": [{ "pattern": "otp-staging.unisys.dev", "custom_domain": true }],
+      "vars": {
+        "OTP_CURRENT_KEY_VERSION": "1",
+        "ADMIN_AUTH_DISABLED": "false",
+        "ACCESS_TEAM_DOMAIN": "https://calm-wind-aaad.cloudflareaccess.com",
+        "ACCESS_AUD": "42103c61422cf90442bfb4c66b1f0c4ed66434c73c2771c0bb6282645abfa38f",
+        // Public self-service demo at /demo/ (project "uOTP Demo"). Not set in production.
+        "DEMO_PROJECT_ID": "prj_aofk5ft7bwprtso4yozdns2sli"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "otp-service-db-staging",
+          "database_id": "75fb0b0c-3bd2-4297-811f-9fbf56ea9b43",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "ratelimits": [
+        // Raised on staging so load tests measure D1, not the limiter.
+        { "name": "API_RATE_LIMITER", "namespace_id": "1002", "simple": { "limit": 12000, "period": 60 } },
+        // Per client IP on the public demo.
+        { "name": "DEMO_RATE_LIMITER", "namespace_id": "1004", "simple": { "limit": 60, "period": 60 } }
+      ]
+    },
+    "production": {
+      // Custom domain only, so traffic always passes the zone's WAF / Access.
+      "workers_dev": false,
+      "routes": [{ "pattern": "otp.unisys.dev", "custom_domain": true }],
+      "vars": {
+        "OTP_CURRENT_KEY_VERSION": "1",
+        "ADMIN_AUTH_DISABLED": "false",
+        // Access app "uOTP Admin Console" protects otp[-staging].unisys.dev/admin.
+        "ACCESS_TEAM_DOMAIN": "https://calm-wind-aaad.cloudflareaccess.com",
+        "ACCESS_AUD": "42103c61422cf90442bfb4c66b1f0c4ed66434c73c2771c0bb6282645abfa38f",
+        // Public demo stays off in production (/demo/ → 404).
+        "DEMO_PROJECT_ID": ""
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "otp-service-db-prod",
+          "database_id": "40345b6f-5fdd-4125-8b72-3bb09707c6bf",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "ratelimits": [
+        { "name": "API_RATE_LIMITER", "namespace_id": "1003", "simple": { "limit": 600, "period": 60 } }
+      ]
+    }
+  }
+}

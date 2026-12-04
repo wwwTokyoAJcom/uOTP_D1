@@ -1,0 +1,8 @@
+# Copy to .dev.vars for `wrangler dev`. Generate each value with:
+#   node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+OTP_MASTER_KEY_V1=REPLACE_WITH_BASE64_32_BYTES
+API_KEY_HASH_SECRET=REPLACE_WITH_BASE64_32_BYTES
+RECOVERY_CODE_HASH_SECRET=REPLACE_WITH_BASE64_32_BYTES
+
+# Local only: skip Cloudflare Access verification for /admin. Never set in staging/production.
+ADMIN_AUTH_DISABLED=true
