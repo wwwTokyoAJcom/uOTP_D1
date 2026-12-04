@@ -1,0 +1,1425 @@
+openapi: 3.1.0
+info:
+  title: uOTP API
+  version: 1.0.0
+  summary: TOTP 2FA API (Cloudflare Workers + D1)
+  description: |
+    Source of truth: `docs/api-contract.md`. When this file and the contract disagree, the contract wins.
+
+    Common rules
+    - Envelope: success `{"success":true,"data":{...}}`, failure `{"success":false,"error":{"code":"...","message":"..."}}`.
+    - Every response carries `Cache-Control: no-store` and `X-Request-Id`. A request `X-Request-Id`
+      (1-64 chars `[A-Za-z0-9._-]`) is echoed, otherwise the server generates one.
+    - Times are UTC Unix epoch **seconds** (integers).
+    - POST/PATCH bodies are `application/json`.
+    - `503 SERVICE_UNAVAILABLE` (DB errors etc.) must be handled fail-closed by clients: it never means "not enrolled".
+    - Failed code verifications: 5 failures lock the credential for 300 seconds. While locked, codes are not
+      verified and `429 ACCOUNT_LOCKED` is returned with a `Retry-After` header (seconds).
+
+    `/v1/*` (project API) authenticates with a project API key (`Authorization: Bearer sk_project_...`);
+    the project is derived from the key, never from the body. `/v1/health` is unauthenticated.
+
+    `/admin/api/*` (admin API) sits behind Cloudflare Access. The Worker validates the
+    `Cf-Access-Jwt-Assertion` JWT itself (bypassed only in development with `ADMIN_AUTH_DISABLED=true`).
+servers:
+  - url: https://otp.example.com
+    description: Replace with the deployment host. Paths below include the `/v1` and `/admin/api` prefixes.
+tags:
+  - name: TOTP
+    description: Enrollment, status, login verification, disable, reset
+  - name: Recovery
+    description: Recovery code verification and regeneration
+  - name: Health
+    description: Unauthenticated liveness check
+  - name: Admin
+    description: Admin API (Cloudflare Access)
+
+security:
+  - projectApiKey: []
+
+paths:
+  # ---------------------------------------------------------------------------
+  # Project API — /v1
+  # ---------------------------------------------------------------------------
+  /v1/totp/setup:
+    post:
+      tags: [TOTP]
+      operationId: totpSetup
+      summary: Start enrollment (create PENDING credential)
+      description: |
+        Returns 409 `ALREADY_ACTIVE` if the user has an ACTIVE credential (use `/v1/totp/reset` instead).
+        An existing PENDING enrollment is replaced by a new one (new `enrollment_id`, new secret).
+        `secret` and `otpauth_uri` are returned only here and must never be logged.
+      x-error-codes: [INVALID_REQUEST, INVALID_API_KEY, PROJECT_DISABLED, ALREADY_ACTIVE, RATE_LIMITED, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SetupRequest' }
+            example: { user_id: '100023', account_name: user@example.com }
+      responses:
+        '200':
+          $ref: '#/components/responses/EnrollmentOk'
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '403': { $ref: '#/components/responses/ProjectDisabled' }
+        '409':
+          description: '`ALREADY_ACTIVE`'
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error_ALREADY_ACTIVE' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /v1/totp/activate:
+    post:
+      tags: [TOTP]
+      operationId: totpActivate
+      summary: Activate an enrollment with the first OTP
+      description: |
+        Unknown enrollment or an enrollment of another user -> 404 `ENROLLMENT_NOT_FOUND`. Expired -> 410 `ENROLLMENT_EXPIRED`.
+        The matched time step is consumed (the same code cannot be reused for `/v1/totp/verify`).
+        On success an existing ACTIVE credential of the same user (reset target) is deleted.
+        `recovery_codes` (10) are returned once only.
+      x-error-codes: [INVALID_REQUEST, INVALID_API_KEY, PROJECT_DISABLED, ENROLLMENT_NOT_FOUND, STATE_CONFLICT, ENROLLMENT_EXPIRED, INVALID_OTP, ACCOUNT_LOCKED, RATE_LIMITED, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ActivateRequest' }
+            example: { user_id: '100023', enrollment_id: enr_a81b2c, code: '284916' }
+      responses:
+        '200':
+          description: Activated
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/ActivateData' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '403': { $ref: '#/components/responses/ProjectDisabled' }
+        '404':
+          description: '`ENROLLMENT_NOT_FOUND`'
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error_ENROLLMENT_NOT_FOUND' }
+        '409': { $ref: '#/components/responses/StateConflict' }
+        '410':
+          description: '`ENROLLMENT_EXPIRED`'
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error_ENROLLMENT_EXPIRED' }
+        '422': { $ref: '#/components/responses/InvalidOtp' }
+        '429': { $ref: '#/components/responses/LockedOrRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /v1/totp/status:
+    post:
+      tags: [TOTP]
+      operationId: totpStatus
+      summary: Get enrollment / lock status
+      description: |
+        If an ACTIVE credential and a reset PENDING enrollment coexist: `status:"ACTIVE", reset_pending:true`.
+        Lock fields reflect the ACTIVE credential (or the PENDING one if there is no ACTIVE).
+        A 5xx / network error / timeout here must NOT be interpreted as `NOT_ENROLLED`.
+      x-error-codes: [INVALID_REQUEST, INVALID_API_KEY, PROJECT_DISABLED, RATE_LIMITED, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserOnlyRequest' }
+            example: { user_id: '100023' }
+      responses:
+        '200':
+          description: Status
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/StatusData' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '403': { $ref: '#/components/responses/ProjectDisabled' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /v1/totp/verify:
+    post:
+      tags: [TOTP]
+      operationId: totpVerify
+      summary: Verify a login OTP
+      description: |
+        `challenge_id` is the customer backend's own MFA challenge id; it is echoed for correlation only.
+        The service does not issue, store or validate challenges. A reused code is rejected with 422 `INVALID_OTP`
+        and counts as a failure. Do not retry automatically.
+      x-error-codes: [INVALID_REQUEST, INVALID_API_KEY, PROJECT_DISABLED, CREDENTIAL_NOT_FOUND, STATE_CONFLICT, INVALID_OTP, ACCOUNT_LOCKED, RATE_LIMITED, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VerifyRequest' }
+            example: { user_id: '100023', challenge_id: mfa_97a3bc, code: '284916' }
+      responses:
+        '200':
+          description: Verified
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/VerifyTotpData' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '403': { $ref: '#/components/responses/ProjectDisabled' }
+        '404': { $ref: '#/components/responses/CredentialNotFound' }
+        '409': { $ref: '#/components/responses/StateConflict' }
+        '422': { $ref: '#/components/responses/InvalidOtp' }
+        '429': { $ref: '#/components/responses/LockedOrRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /v1/totp/disable:
+    post:
+      tags: [TOTP]
+      operationId: totpDisable
+      summary: Disable OTP (deletes the credential and its recovery codes)
+      description: |
+        Requires the customer backend to have re-authenticated the user's password first.
+        Exactly one of `code` or `recovery_code` is sent. Audit logs are retained.
+      x-error-codes: [INVALID_REQUEST, INVALID_API_KEY, PROJECT_DISABLED, CREDENTIAL_NOT_FOUND, STATE_CONFLICT, INVALID_OTP, INVALID_RECOVERY_CODE, ACCOUNT_LOCKED, RATE_LIMITED, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DisableRequest' }
+            examples:
+              otp: { value: { user_id: '100023', code: '284916' } }
+              recovery: { value: { user_id: '100023', recovery_code: ABCDE-FGHIJ-KLMNO-PQRST-UVWXYZ } }
+      responses:
+        '200':
+          description: Disabled
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/DisableData' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '403': { $ref: '#/components/responses/ProjectDisabled' }
+        '404': { $ref: '#/components/responses/CredentialNotFound' }
+        '409': { $ref: '#/components/responses/StateConflict' }
+        '422': { $ref: '#/components/responses/InvalidOtpOrRecoveryCode' }
+        '429': { $ref: '#/components/responses/LockedOrRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /v1/totp/reset:
+    post:
+      tags: [TOTP]
+      operationId: totpReset
+      summary: Start re-enrollment (keeps the current ACTIVE credential until the new one is activated)
+      description: |
+        Requires password re-authentication by the customer backend. Exactly one of `code` or `recovery_code` is sent.
+        Creates a new PENDING enrollment (replacing an earlier PENDING one). The existing ACTIVE credential keeps
+        working until `/v1/totp/activate` succeeds with the new `enrollment_id`; abandoning the new enrollment
+        leaves the old one intact. Response is identical to `/v1/totp/setup`.
+      x-error-codes: [INVALID_REQUEST, INVALID_API_KEY, PROJECT_DISABLED, CREDENTIAL_NOT_FOUND, STATE_CONFLICT, INVALID_OTP, INVALID_RECOVERY_CODE, ACCOUNT_LOCKED, RATE_LIMITED, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResetRequest' }
+            example: { user_id: '100023', account_name: user@example.com, code: '284916' }
+      responses:
+        '200': { $ref: '#/components/responses/EnrollmentOk' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '403': { $ref: '#/components/responses/ProjectDisabled' }
+        '404': { $ref: '#/components/responses/CredentialNotFound' }
+        '409': { $ref: '#/components/responses/StateConflict' }
+        '422': { $ref: '#/components/responses/InvalidOtpOrRecoveryCode' }
+        '429': { $ref: '#/components/responses/LockedOrRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /v1/recovery/verify:
+    post:
+      tags: [Recovery]
+      operationId: recoveryVerify
+      summary: Verify a login with a recovery code (one-time)
+      x-error-codes: [INVALID_REQUEST, INVALID_API_KEY, PROJECT_DISABLED, CREDENTIAL_NOT_FOUND, STATE_CONFLICT, INVALID_RECOVERY_CODE, ACCOUNT_LOCKED, RATE_LIMITED, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RecoveryVerifyRequest' }
+            example: { user_id: '100023', challenge_id: mfa_97a3bc, recovery_code: ABCDE-FGHIJ-KLMNO-PQRST-UVWXYZ }
+      responses:
+        '200':
+          description: Verified; the code is consumed
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/VerifyRecoveryData' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '403': { $ref: '#/components/responses/ProjectDisabled' }
+        '404': { $ref: '#/components/responses/CredentialNotFound' }
+        '409': { $ref: '#/components/responses/StateConflict' }
+        '422':
+          description: '`INVALID_RECOVERY_CODE` (wrong or already used)'
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error_INVALID_RECOVERY_CODE' }
+        '429': { $ref: '#/components/responses/LockedOrRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /v1/recovery/regenerate:
+    post:
+      tags: [Recovery]
+      operationId: recoveryRegenerate
+      summary: Regenerate the 10 recovery codes (all previous codes are revoked)
+      description: Requires password re-authentication by the customer backend. New codes are returned once only.
+      x-error-codes: [INVALID_REQUEST, INVALID_API_KEY, PROJECT_DISABLED, CREDENTIAL_NOT_FOUND, STATE_CONFLICT, INVALID_OTP, ACCOUNT_LOCKED, RATE_LIMITED, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegenerateRequest' }
+            example: { user_id: '100023', code: '284916' }
+      responses:
+        '200':
+          description: Regenerated
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/RegenerateData' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '403': { $ref: '#/components/responses/ProjectDisabled' }
+        '404': { $ref: '#/components/responses/CredentialNotFound' }
+        '409': { $ref: '#/components/responses/StateConflict' }
+        '422': { $ref: '#/components/responses/InvalidOtp' }
+        '429': { $ref: '#/components/responses/LockedOrRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /v1/health:
+    get:
+      tags: [Health]
+      operationId: health
+      summary: Liveness (no authentication, no sensitive data)
+      security: []
+      x-error-codes: [INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [status]
+                        properties:
+                          status: { const: ok }
+              example: { success: true, data: { status: ok } }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  # ---------------------------------------------------------------------------
+  # Admin API — /admin/api (Cloudflare Access)
+  # ---------------------------------------------------------------------------
+  /admin/api/me:
+    get:
+      tags: [Admin]
+      operationId: adminMe
+      summary: Current admin identity
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [UNAUTHORIZED, FORBIDDEN, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Identity (email is null when admin auth is disabled in development)
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [email]
+                        properties:
+                          email: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/api/overview:
+    get:
+      tags: [Admin]
+      operationId: adminOverview
+      summary: Dashboard totals
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [UNAUTHORIZED, FORBIDDEN, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Overview
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Overview' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/api/projects:
+    get:
+      tags: [Admin]
+      operationId: adminListProjects
+      summary: List projects (not paginated)
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [UNAUTHORIZED, FORBIDDEN, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Projects
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [items]
+                        properties:
+                          items:
+                            type: array
+                            items: { $ref: '#/components/schemas/Project' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Admin]
+      operationId: adminCreateProject
+      summary: Create a project
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [INVALID_REQUEST, UNAUTHORIZED, FORBIDDEN, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateProjectRequest' }
+            example: { name: My Service, issuer: MyService }
+      responses:
+        '200': { $ref: '#/components/responses/ProjectOk' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/api/projects/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Admin]
+      operationId: adminGetProject
+      summary: Get a project
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [UNAUTHORIZED, FORBIDDEN, NOT_FOUND, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200': { $ref: '#/components/responses/ProjectOk' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/AdminNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    patch:
+      tags: [Admin]
+      operationId: adminUpdateProject
+      summary: Update a project (name, issuer, status)
+      description: Setting `status` to `DISABLED` makes every `/v1` call with this project's keys return 403 `PROJECT_DISABLED`.
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [INVALID_REQUEST, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateProjectRequest' }
+            example: { status: DISABLED }
+      responses:
+        '200': { $ref: '#/components/responses/ProjectOk' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/AdminNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/api/projects/{id}/keys:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Admin]
+      operationId: adminListKeys
+      summary: List API keys of a project (never includes the key itself)
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [UNAUTHORIZED, FORBIDDEN, NOT_FOUND, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Keys
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [items]
+                        properties:
+                          items:
+                            type: array
+                            items: { $ref: '#/components/schemas/ApiKey' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/AdminNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Admin]
+      operationId: adminCreateKey
+      summary: Issue an API key (the raw key is returned once)
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [INVALID_REQUEST, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateKeyRequest' }
+            example: { name: web-backend-prod, expires_at: null }
+      responses:
+        '200':
+          description: Issued. `api_key` is shown once and cannot be retrieved again.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [key, api_key]
+                        properties:
+                          key: { $ref: '#/components/schemas/ApiKey' }
+                          api_key:
+                            type: string
+                            pattern: '^sk_project_[A-Z2-7]{52}$'
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/AdminNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/api/projects/{id}/keys/{keyId}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - name: keyId
+        in: path
+        required: true
+        schema: { type: string, examples: [key_7m2q] }
+    delete:
+      tags: [Admin]
+      operationId: adminRevokeKey
+      summary: Revoke an API key (sets revoked_at)
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [UNAUTHORIZED, FORBIDDEN, NOT_FOUND, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Revoked
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [key]
+                        properties:
+                          key: { $ref: '#/components/schemas/ApiKey' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/AdminNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/api/projects/{id}/stats:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Admin]
+      operationId: adminProjectStats
+      summary: Authentication statistics for a period (max 90 days, default last 7 days)
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [INVALID_REQUEST, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: from
+          in: query
+          schema: { type: integer, minimum: 0 }
+          description: Epoch seconds (inclusive)
+        - name: to
+          in: query
+          schema: { type: integer, minimum: 0 }
+          description: Epoch seconds (inclusive). `to - from` must not exceed 90 days.
+      responses:
+        '200':
+          description: Stats
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Stats' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/AdminNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/api/projects/{id}/logs:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Admin]
+      operationId: adminProjectLogs
+      summary: Authentication logs (cursor pagination)
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [INVALID_REQUEST, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - name: user_id
+          in: query
+          schema: { $ref: '#/components/schemas/UserId' }
+          description: Exact match
+        - name: event
+          in: query
+          schema: { $ref: '#/components/schemas/AuthEvent' }
+        - name: result
+          in: query
+          schema: { type: string, enum: [SUCCESS, FAIL] }
+        - name: from
+          in: query
+          schema: { type: integer, minimum: 0 }
+        - name: to
+          in: query
+          schema: { type: integer, minimum: 0 }
+          description: Epoch seconds (inclusive)
+      responses:
+        '200':
+          description: Page of logs; `next_cursor` is null on the last page
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [items, next_cursor]
+                        properties:
+                          items:
+                            type: array
+                            items: { $ref: '#/components/schemas/AuthLog' }
+                          next_cursor: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/AdminNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/api/projects/{id}/users:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Admin]
+      operationId: adminProjectUsers
+      summary: Enrolled users of a project (cursor pagination). Never includes secrets.
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [INVALID_REQUEST, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - name: user_id
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 128 }
+          description: Prefix match
+        - name: status
+          in: query
+          schema: { type: string, enum: [PENDING, ACTIVE] }
+      responses:
+        '200':
+          description: Page of credentials; `next_cursor` is null on the last page
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [items, next_cursor]
+                        properties:
+                          items:
+                            type: array
+                            items: { $ref: '#/components/schemas/UserCredential' }
+                          next_cursor: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/AdminNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/api/maintenance/reencrypt:
+    post:
+      tags: [Admin]
+      operationId: adminReencrypt
+      summary: Re-encrypt up to `limit` credentials still on an old key version (key rotation)
+      description: |
+        Call repeatedly after bumping OTP_CURRENT_KEY_VERSION until `remaining` is 0, then remove the old key secret.
+        Uses optimistic version checks; `skipped` rows changed concurrently and are picked up by the next call.
+      security: [{ cloudflareAccess: [] }]
+      x-error-codes: [INVALID_REQUEST, UNAUTHORIZED, FORBIDDEN, INTERNAL_ERROR, SERVICE_UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
+      responses:
+        '200':
+          description: Batch result
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [current_key_version, updated, skipped, remaining]
+                        properties:
+                          current_key_version: { type: integer }
+                          updated: { type: integer }
+                          skipped: { type: integer }
+                          remaining: { type: integer }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+components:
+  securitySchemes:
+    projectApiKey:
+      type: http
+      scheme: bearer
+      bearerFormat: 'sk_project_<52 base32 chars>'
+      description: |
+        Project API key. Server-side only — never ship it to browsers or mobile apps.
+        Missing/unknown/revoked/expired key -> 401 `INVALID_API_KEY`; disabled project -> 403 `PROJECT_DISABLED`.
+    cloudflareAccess:
+      type: apiKey
+      in: header
+      name: Cf-Access-Jwt-Assertion
+      description: |
+        Set by Cloudflare Access in front of `/admin/*`; clients do not send it manually (browser session via Access).
+        The Worker verifies the JWT signature and claims itself rather than trusting the header's presence.
+        Missing/invalid JWT -> 401 `UNAUTHORIZED`; authenticated but not allowed -> 403 `FORBIDDEN`.
+        Development only: `ADMIN_AUTH_DISABLED=true` bypasses the check.
+
+  headers:
+    CacheControl:
+      description: Always `no-store`
+      schema: { type: string, const: no-store }
+    XRequestId:
+      description: Echo of the request `X-Request-Id`, or a generated id
+      schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,64}$' }
+    RetryAfter:
+      description: Seconds until the lock expires (sent with ACCOUNT_LOCKED)
+      schema: { type: integer, minimum: 0 }
+
+  parameters:
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Optional correlation id, echoed in the response. Invalid values are replaced by a generated id.
+      schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,64}$' }
+    ProjectId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, examples: [prj_3kq9v] }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from a previous `next_cursor`
+      schema: { type: string }
+
+  schemas:
+    # --- envelope -------------------------------------------------------------
+    SuccessEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success: { const: true }
+        data: {}
+    ErrorEnvelope:
+      type: object
+      required: [success, error]
+      properties:
+        success: { const: false }
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { $ref: '#/components/schemas/ErrorCode' }
+            message:
+              type: string
+              description: Human-readable, generic. Never contains secrets or SQL.
+    ErrorCode:
+      type: string
+      enum:
+        - INVALID_REQUEST
+        - INVALID_API_KEY
+        - UNAUTHORIZED
+        - PROJECT_DISABLED
+        - FORBIDDEN
+        - CREDENTIAL_NOT_FOUND
+        - ENROLLMENT_NOT_FOUND
+        - NOT_FOUND
+        - ALREADY_ACTIVE
+        - STATE_CONFLICT
+        - ENROLLMENT_EXPIRED
+        - INVALID_OTP
+        - INVALID_RECOVERY_CODE
+        - ACCOUNT_LOCKED
+        - RATE_LIMITED
+        - INTERNAL_ERROR
+        - SERVICE_UNAVAILABLE
+      description: |
+        | HTTP | code |
+        |---|---|
+        | 400 | INVALID_REQUEST |
+        | 401 | INVALID_API_KEY, UNAUTHORIZED (admin) |
+        | 403 | PROJECT_DISABLED, FORBIDDEN |
+        | 404 | CREDENTIAL_NOT_FOUND, ENROLLMENT_NOT_FOUND, NOT_FOUND |
+        | 409 | ALREADY_ACTIVE, STATE_CONFLICT |
+        | 410 | ENROLLMENT_EXPIRED |
+        | 422 | INVALID_OTP (incl. reuse), INVALID_RECOVERY_CODE |
+        | 429 | ACCOUNT_LOCKED (Retry-After seconds), RATE_LIMITED |
+        | 500 | INTERNAL_ERROR |
+        | 503 | SERVICE_UNAVAILABLE (fail closed) |
+
+    # Per-code error schemas (envelope with `code` fixed)
+    Error_INVALID_REQUEST: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: INVALID_REQUEST } } } } }] }
+    Error_INVALID_API_KEY: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: INVALID_API_KEY } } } } }] }
+    Error_UNAUTHORIZED: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: UNAUTHORIZED } } } } }] }
+    Error_PROJECT_DISABLED: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: PROJECT_DISABLED } } } } }] }
+    Error_FORBIDDEN: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: FORBIDDEN } } } } }] }
+    Error_CREDENTIAL_NOT_FOUND: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: CREDENTIAL_NOT_FOUND } } } } }] }
+    Error_ENROLLMENT_NOT_FOUND: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: ENROLLMENT_NOT_FOUND } } } } }] }
+    Error_NOT_FOUND: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: NOT_FOUND } } } } }] }
+    Error_ALREADY_ACTIVE: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: ALREADY_ACTIVE } } } } }] }
+    Error_STATE_CONFLICT: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: STATE_CONFLICT } } } } }] }
+    Error_ENROLLMENT_EXPIRED: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: ENROLLMENT_EXPIRED } } } } }] }
+    Error_INVALID_OTP: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: INVALID_OTP } } } } }] }
+    Error_INVALID_RECOVERY_CODE: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: INVALID_RECOVERY_CODE } } } } }] }
+    Error_INTERNAL_ERROR: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: INTERNAL_ERROR } } } } }] }
+    Error_SERVICE_UNAVAILABLE: { allOf: [{ $ref: '#/components/schemas/ErrorEnvelope' }, { properties: { error: { properties: { code: { const: SERVICE_UNAVAILABLE } } } } }] }
+    Error_INVALID_OTP_OR_RECOVERY:
+      allOf:
+        - $ref: '#/components/schemas/ErrorEnvelope'
+        - properties: { error: { properties: { code: { enum: [INVALID_OTP, INVALID_RECOVERY_CODE] } } } }
+    Error_429:
+      allOf:
+        - $ref: '#/components/schemas/ErrorEnvelope'
+        - properties: { error: { properties: { code: { enum: [ACCOUNT_LOCKED, RATE_LIMITED] } } } }
+
+    # --- field types ------------------------------------------------------------
+    UserId:
+      type: string
+      pattern: '^[A-Za-z0-9._:@-]{1,128}$'
+      description: Customer's stable user identifier (not a mutable email if avoidable)
+      examples: ['100023']
+    AccountName:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[^\x00-\x1F\x7F:]+$'
+      description: Label shown in the authenticator app (no control characters, no ':' per the Key URI format)
+      examples: [user@example.com]
+    OtpCode:
+      type: string
+      pattern: '^\d{6}$'
+      description: 6-digit string (leading zeros preserved; never send as a number)
+      examples: ['028491']
+    ChallengeId:
+      type: string
+      pattern: '^[A-Za-z0-9._:-]{1,128}$'
+      description: The customer backend's own MFA challenge id (correlation only; not validated by the service)
+      examples: [mfa_97a3bc]
+    RecoveryCodeInput:
+      type: string
+      description: |
+        Case, hyphens and spaces are ignored; after normalization it must be 26 base32 characters.
+        Issued format: `XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX` (uppercase base32, groups 5-5-5-5-6).
+      examples: [ABCDE-FGHIJ-KLMNO-PQRST-UVWXYZ]
+    RecoveryCode:
+      type: string
+      pattern: '^[A-Z2-7]{5}-[A-Z2-7]{5}-[A-Z2-7]{5}-[A-Z2-7]{5}-[A-Z2-7]{6}$'
+    EnrollmentId:
+      type: string
+      examples: [enr_a81b2c]
+    EpochSeconds:
+      type: integer
+      minimum: 0
+
+    # --- /v1 requests -----------------------------------------------------------
+    SetupRequest:
+      type: object
+      required: [user_id, account_name]
+      properties:
+        user_id: { $ref: '#/components/schemas/UserId' }
+        account_name: { $ref: '#/components/schemas/AccountName' }
+    ActivateRequest:
+      type: object
+      required: [user_id, enrollment_id, code]
+      properties:
+        user_id: { $ref: '#/components/schemas/UserId' }
+        enrollment_id: { $ref: '#/components/schemas/EnrollmentId' }
+        code: { $ref: '#/components/schemas/OtpCode' }
+    UserOnlyRequest:
+      type: object
+      required: [user_id]
+      properties:
+        user_id: { $ref: '#/components/schemas/UserId' }
+    VerifyRequest:
+      type: object
+      required: [user_id, challenge_id, code]
+      properties:
+        user_id: { $ref: '#/components/schemas/UserId' }
+        challenge_id: { $ref: '#/components/schemas/ChallengeId' }
+        code: { $ref: '#/components/schemas/OtpCode' }
+    CodeOrRecovery:
+      description: Exactly one of `code` or `recovery_code` (oneOf — sending both matches both branches and is invalid).
+      oneOf:
+        - type: object
+          required: [code]
+          properties:
+            code: { $ref: '#/components/schemas/OtpCode' }
+        - type: object
+          required: [recovery_code]
+          properties:
+            recovery_code: { $ref: '#/components/schemas/RecoveryCodeInput' }
+    DisableRequest:
+      allOf:
+        - type: object
+          required: [user_id]
+          properties:
+            user_id: { $ref: '#/components/schemas/UserId' }
+        - $ref: '#/components/schemas/CodeOrRecovery'
+    ResetRequest:
+      allOf:
+        - type: object
+          required: [user_id, account_name]
+          properties:
+            user_id: { $ref: '#/components/schemas/UserId' }
+            account_name: { $ref: '#/components/schemas/AccountName' }
+        - $ref: '#/components/schemas/CodeOrRecovery'
+    RecoveryVerifyRequest:
+      type: object
+      required: [user_id, challenge_id, recovery_code]
+      properties:
+        user_id: { $ref: '#/components/schemas/UserId' }
+        challenge_id: { $ref: '#/components/schemas/ChallengeId' }
+        recovery_code: { $ref: '#/components/schemas/RecoveryCodeInput' }
+    RegenerateRequest:
+      type: object
+      required: [user_id, code]
+      properties:
+        user_id: { $ref: '#/components/schemas/UserId' }
+        code: { $ref: '#/components/schemas/OtpCode' }
+
+    # --- /v1 response data ------------------------------------------------------
+    EnrollmentData:
+      type: object
+      required: [enrollment_id, secret, otpauth_uri, expires_in, expires_at, status]
+      properties:
+        enrollment_id: { $ref: '#/components/schemas/EnrollmentId' }
+        secret:
+          type: string
+          pattern: '^[A-Z2-7]+$'
+          description: Base32 (no padding) TOTP secret for manual entry. Never log or persist.
+        otpauth_uri:
+          type: string
+          description: |
+            `otpauth://totp/<issuer>:<account>?secret=...&issuer=...&algorithm=SHA1&digits=6&period=30`.
+            Render the QR code locally; never send it to an external QR service; never log.
+        expires_in: { const: 600 }
+        expires_at: { $ref: '#/components/schemas/EpochSeconds' }
+        status: { const: PENDING }
+    ActivateData:
+      type: object
+      required: [user_id, status, recovery_codes]
+      properties:
+        user_id: { $ref: '#/components/schemas/UserId' }
+        status: { const: ACTIVE }
+        recovery_codes:
+          type: array
+          minItems: 10
+          maxItems: 10
+          items: { $ref: '#/components/schemas/RecoveryCode' }
+          description: Returned once only. Show to the user; never log or store in plaintext.
+    StatusData:
+      type: object
+      required: [user_id, status, reset_pending, locked, locked_until, activated_at]
+      properties:
+        user_id: { $ref: '#/components/schemas/UserId' }
+        status: { type: string, enum: [NOT_ENROLLED, PENDING, ACTIVE] }
+        reset_pending:
+          type: boolean
+          description: true when an ACTIVE credential and a re-enrollment PENDING coexist
+        locked: { type: boolean }
+        locked_until: { type: [integer, 'null'], minimum: 0 }
+        activated_at: { type: [integer, 'null'], minimum: 0 }
+      examples:
+        - { user_id: '100023', status: ACTIVE, reset_pending: false, locked: false, locked_until: null, activated_at: 1796360000 }
+    VerifyTotpData:
+      type: object
+      required: [verified, user_id, challenge_id, method]
+      properties:
+        verified: { const: true }
+        user_id: { $ref: '#/components/schemas/UserId' }
+        challenge_id: { $ref: '#/components/schemas/ChallengeId' }
+        method: { const: TOTP }
+    VerifyRecoveryData:
+      type: object
+      required: [verified, user_id, challenge_id, method, remaining_codes]
+      properties:
+        verified: { const: true }
+        user_id: { $ref: '#/components/schemas/UserId' }
+        challenge_id: { $ref: '#/components/schemas/ChallengeId' }
+        method: { const: RECOVERY_CODE }
+        remaining_codes: { type: integer, minimum: 0, maximum: 9 }
+    DisableData:
+      type: object
+      required: [user_id, status]
+      properties:
+        user_id: { $ref: '#/components/schemas/UserId' }
+        status: { const: NOT_ENROLLED }
+    RegenerateData:
+      type: object
+      required: [user_id, recovery_codes]
+      properties:
+        user_id: { $ref: '#/components/schemas/UserId' }
+        recovery_codes:
+          type: array
+          minItems: 10
+          maxItems: 10
+          items: { $ref: '#/components/schemas/RecoveryCode' }
+
+    # --- admin ------------------------------------------------------------------
+    Overview:
+      type: object
+      required: [projects, active_projects, active_users, requests_24h, success_24h, success_rate_24h]
+      properties:
+        projects: { type: integer, minimum: 0 }
+        active_projects: { type: integer, minimum: 0 }
+        active_users: { type: integer, minimum: 0 }
+        requests_24h: { type: integer, minimum: 0 }
+        success_24h: { type: integer, minimum: 0 }
+        success_rate_24h:
+          type: [number, 'null']
+          description: null when there were no requests
+    ProjectName: { type: string, minLength: 1, maxLength: 64 }
+    Issuer: { type: string, minLength: 1, maxLength: 64, pattern: '^[^\x00-\x1F\x7F:]+$', description: "Issuer shown in the authenticator app; must not contain ':'" }
+    Project:
+      type: object
+      required: [id, name, issuer, status, created_at, updated_at, active_users]
+      properties:
+        id: { type: string, examples: [prj_3kq9v] }
+        name: { $ref: '#/components/schemas/ProjectName' }
+        issuer: { $ref: '#/components/schemas/Issuer' }
+        status: { type: string, enum: [ACTIVE, DISABLED] }
+        created_at: { $ref: '#/components/schemas/EpochSeconds' }
+        updated_at: { $ref: '#/components/schemas/EpochSeconds' }
+        active_users: { type: integer, minimum: 0 }
+    CreateProjectRequest:
+      type: object
+      required: [name, issuer]
+      properties:
+        name: { $ref: '#/components/schemas/ProjectName' }
+        issuer: { $ref: '#/components/schemas/Issuer' }
+    UpdateProjectRequest:
+      type: object
+      properties:
+        name: { $ref: '#/components/schemas/ProjectName' }
+        issuer: { $ref: '#/components/schemas/Issuer' }
+        status: { type: string, enum: [ACTIVE, DISABLED] }
+    ApiKey:
+      type: object
+      required: [id, project_id, name, key_hint, created_at, expires_at, revoked_at]
+      properties:
+        id: { type: string, examples: [key_7m2q] }
+        project_id: { type: string }
+        name: { type: string }
+        key_hint: { type: string, description: Last 4 characters of the key }
+        created_at: { $ref: '#/components/schemas/EpochSeconds' }
+        expires_at: { type: [integer, 'null'], minimum: 0 }
+        revoked_at: { type: [integer, 'null'], minimum: 0 }
+    CreateKeyRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, description: 'Length limit not specified by the contract' }
+        expires_at: { type: [integer, 'null'], minimum: 0 }
+    Stats:
+      type: object
+      required: [from, to, total, success, fail, success_rate, active_users, pending_users, by_event, daily]
+      properties:
+        from: { $ref: '#/components/schemas/EpochSeconds' }
+        to: { $ref: '#/components/schemas/EpochSeconds' }
+        total: { type: integer, minimum: 0 }
+        success: { type: integer, minimum: 0 }
+        fail: { type: integer, minimum: 0 }
+        success_rate: { type: [number, 'null'] }
+        active_users: { type: integer, minimum: 0 }
+        pending_users: { type: integer, minimum: 0 }
+        by_event:
+          type: array
+          items:
+            type: object
+            required: [event, success, fail]
+            properties:
+              event: { type: string }
+              success: { type: integer, minimum: 0 }
+              fail: { type: integer, minimum: 0 }
+        daily:
+          type: array
+          items:
+            type: object
+            required: [date, success, fail]
+            properties:
+              date: { type: string, format: date, description: 'YYYY-MM-DD (UTC)' }
+              success: { type: integer, minimum: 0 }
+              fail: { type: integer, minimum: 0 }
+    AuthEvent:
+      type: string
+      enum: [SETUP, ACTIVATE, VERIFY, RECOVERY_VERIFY, DISABLE, RESET, RECOVERY_REGENERATE]
+    AuthLog:
+      type: object
+      required: [id, user_id, event, result, error_code, challenge_id, request_id, created_at]
+      properties:
+        id: { type: string }
+        user_id: { type: [string, 'null'] }
+        event: { $ref: '#/components/schemas/AuthEvent' }
+        result: { type: string, enum: [SUCCESS, FAIL] }
+        error_code: { type: [string, 'null'] }
+        challenge_id: { type: [string, 'null'] }
+        request_id: { type: string }
+        created_at: { $ref: '#/components/schemas/EpochSeconds' }
+    UserCredential:
+      type: object
+      required: [enrollment_id, user_id, status, failed_attempts, locked_until, created_at, activated_at, last_verified_at, pending_expires_at]
+      properties:
+        enrollment_id: { type: string }
+        user_id: { $ref: '#/components/schemas/UserId' }
+        status: { type: string, enum: [PENDING, ACTIVE] }
+        failed_attempts: { type: integer, minimum: 0 }
+        locked_until: { type: [integer, 'null'] }
+        created_at: { $ref: '#/components/schemas/EpochSeconds' }
+        activated_at: { type: [integer, 'null'] }
+        last_verified_at: { type: [integer, 'null'] }
+        pending_expires_at: { type: [integer, 'null'] }
+
+  responses:
+    EnrollmentOk:
+      description: PENDING enrollment created (setup / reset)
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/SuccessEnvelope'
+              - properties:
+                  data: { $ref: '#/components/schemas/EnrollmentData' }
+    ProjectOk:
+      description: Project
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/SuccessEnvelope'
+              - properties:
+                  data: { $ref: '#/components/schemas/Project' }
+    InvalidRequest:
+      description: '`INVALID_REQUEST` — malformed JSON or field validation failure'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_INVALID_REQUEST' }
+    InvalidApiKey:
+      description: '`INVALID_API_KEY` — missing, unknown, revoked or expired key'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_INVALID_API_KEY' }
+    ProjectDisabled:
+      description: '`PROJECT_DISABLED`'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_PROJECT_DISABLED' }
+    CredentialNotFound:
+      description: '`CREDENTIAL_NOT_FOUND` — no ACTIVE credential. During login this is NOT permission to skip MFA if your own records say MFA is enabled.'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_CREDENTIAL_NOT_FOUND' }
+    StateConflict:
+      description: '`STATE_CONFLICT` — concurrent state change; do not auto-retry, re-read status and restart the flow'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_STATE_CONFLICT' }
+    InvalidOtp:
+      description: '`INVALID_OTP` — wrong or reused code (counts toward the lock)'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_INVALID_OTP' }
+    InvalidOtpOrRecoveryCode:
+      description: '`INVALID_OTP` or `INVALID_RECOVERY_CODE` depending on which field was sent'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_INVALID_OTP_OR_RECOVERY' }
+    RateLimited:
+      description: '`RATE_LIMITED`'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - properties: { error: { properties: { code: { const: RATE_LIMITED } } } }
+    LockedOrRateLimited:
+      description: |
+        `ACCOUNT_LOCKED` (5 failures -> 300 s lock; codes are not verified while locked) or `RATE_LIMITED`.
+        `Retry-After` is present for `ACCOUNT_LOCKED`.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_429' }
+    InternalError:
+      description: '`INTERNAL_ERROR` — treat as failure (fail closed)'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_INTERNAL_ERROR' }
+    ServiceUnavailable:
+      description: '`SERVICE_UNAVAILABLE` — DB error etc. Fail closed: never interpret as NOT_ENROLLED.'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_SERVICE_UNAVAILABLE' }
+    AdminUnauthorized:
+      description: '`UNAUTHORIZED` — missing or invalid Cloudflare Access JWT'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_UNAUTHORIZED' }
+    AdminForbidden:
+      description: '`FORBIDDEN`'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_FORBIDDEN' }
+    AdminNotFound:
+      description: '`NOT_FOUND` — project or key does not exist'
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+        X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error_NOT_FOUND' }
