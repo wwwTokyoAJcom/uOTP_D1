@@ -4,12 +4,95 @@ Google Authenticator 호환 TOTP(RFC 6238) 2단계 인증 API와 경량 관리 C
 
 | 문서 | 내용 |
 |---|---|
-| `docs/otp-d1-implementation-plan.md` | 구현계획서 (원본) |
-| `docs/development-plan.md` | 개발 계획, 설계 결정(§1), 진행 상태 |
-| `docs/api-contract.md` | **구현 기준 API 계약** |
-| `docs/openapi.yaml` | OpenAPI 3.1 |
-| `docs/integration-guide.md` | 고객 백엔드 연동 가이드 (레퍼런스 클라이언트 포함) |
+| `README.md` | 시스템 구성, 개발·테스트·배포·운영 절차 |
 | `loadtest/README.md` | k6 부하 테스트 (staging 전용) |
+
+설계 문서(구현계획서, 개발 계획, API 계약, OpenAPI, 연동 가이드)는 저장소 밖에서 관리한다.
+
+## 시스템 구성
+
+```mermaid
+flowchart LR
+    subgraph Clients["클라이언트"]
+        BE["고객 서비스 백엔드<br/>(로그인 서버)"]
+        ADM["관리자 브라우저"]
+        DEMO["체험 사용자 브라우저<br/>(staging 전용)"]
+        APP["사용자 인증 앱<br/>(Google Authenticator 등)"]
+    end
+
+    subgraph Edge["Cloudflare Edge (unisys.dev 존)"]
+        WAF["WAF Rate Limiting<br/>uotp-api-per-ip"]
+        ACCESS["Cloudflare Access<br/>앱: uOTP Admin Console<br/>정책: uotp-admins"]
+    end
+
+    subgraph Worker["Worker: otp-service"]
+        direction TB
+        V1["/v1/*<br/>API Key 인증 → Key별 Rate Limit"]
+        ADMIN["/admin/api/*, /admin/<br/>Access JWT 재검증"]
+        DEMOR["/demo/*<br/>쿠키 기반 사용자 · IP별 Rate Limit"]
+        SVC["services<br/>otp · totp · crypto(AES-GCM/HMAC)<br/>recovery · apikey · admin · audit"]
+        CRON["Cron 03:00 UTC<br/>만료 PENDING · 30일 초과 로그 정리"]
+        V1 --> SVC
+        ADMIN --> SVC
+        DEMOR --> SVC
+    end
+
+    subgraph Bindings["바인딩"]
+        D1[("D1<br/>projects · project_api_keys<br/>totp_credentials · recovery_codes<br/>auth_logs")]
+        ASSETS["Static Assets<br/>관리 Console SPA (public/)"]
+        RL["Rate Limiting<br/>API_RATE_LIMITER<br/>DEMO_RATE_LIMITER"]
+        SEC["Secrets<br/>OTP_MASTER_KEY_V{n}<br/>API_KEY_HASH_SECRET<br/>RECOVERY_CODE_HASH_SECRET"]
+    end
+
+    BE -- "HTTPS + Bearer sk_project_…" --> WAF --> V1
+    ADM -- "HTTPS" --> ACCESS -- "Cf-Access-Jwt-Assertion" --> ADMIN
+    DEMO -- "HTTPS" --> DEMOR
+    APP -. "QR 스캔(otpauth URI) 후<br/>6자리 코드를 사용자가 입력" .-> BE
+
+    SVC --> D1
+    SVC --> SEC
+    V1 --> RL
+    DEMOR --> RL
+    ADMIN --> ASSETS
+    CRON --> D1
+```
+
+| 환경 | 호스트 | D1 | 비고 |
+|---|---|---|---|
+| production | `otp.unisys.dev` | `otp-service-db-prod` | `/demo/` 비활성(404) |
+| staging | `otp-staging.unisys.dev` | `otp-service-db-staging` | `/demo/` 공개, 부하·동시성 테스트용 |
+
+두 환경은 Worker 설정, D1, 시크릿을 분리하고 Access 앱 하나를 공유한다. `workers.dev`는 꺼져 있어 모든 트래픽이 커스텀 도메인의 WAF와 Access를 거친다.
+
+### 로그인 2단계 인증 흐름
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as 사용자
+    participant S as 고객 서비스 백엔드
+    participant O as otp-service (Worker)
+    participant D as D1
+
+    U->>S: ID/비밀번호 로그인
+    S->>O: POST /v1/totp/status {user_id}
+    O->>D: Credential 조회
+    O-->>S: status: ACTIVE
+    S-->>U: OTP 입력 화면
+    U->>S: 인증 앱의 6자리 코드
+    S->>O: POST /v1/totp/verify {user_id, challenge_id, code}
+    O->>D: 복호화·검증 후 last_used_step 갱신 + 감사 로그 (batch)
+    alt 성공
+        O-->>S: 200 verified: true
+        S-->>U: 로그인 완료
+    else 코드 불일치·재사용
+        O-->>S: 422 INVALID_OTP (실패 카운트 +1)
+    else 5회 실패
+        O-->>S: 429 ACCOUNT_LOCKED (Retry-After 300)
+    else DB 오류
+        O-->>S: 503 → 고객 서비스는 로그인 거부 (fail-closed)
+    end
+```
 
 ## 구조
 

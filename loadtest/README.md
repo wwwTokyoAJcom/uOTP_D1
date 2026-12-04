@@ -64,7 +64,7 @@ API Key는 셸 히스토리에 남지 않도록 환경변수나 시크릿 매니
 
 ## 기록할 항목
 
-결과는 `docs/load-test-results.md`에 단계(10/50/100 RPS)별로 남긴다.
+결과는 단계(10/50/100 RPS)별로 남기고, k6 요약 JSON은 `loadtest/result-<env>-<YYYYMMDD>.json`으로 저장한다.
 
 - 실행 일시, 대상 환경·Worker 버전(배포 ID), k6 버전, 실행 위치(리전), `USERS`, `STAGE_DURATION`
 - 엔드포인트·단계별 **p50 / p95 / p99**, 처리량(실제 달성 RPS), `dropped_iterations`
