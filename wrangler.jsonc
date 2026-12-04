@@ -69,7 +69,7 @@
       "vars": {
         "OTP_CURRENT_KEY_VERSION": "1",
         "ADMIN_AUTH_DISABLED": "false",
-        // Access app "uOTP Admin Console" protects otp[-staging].unisys.dev/admin.
+        // Access app "uOTP Admin Console" protects /admin on the production and staging hosts.
         "ACCESS_TEAM_DOMAIN": "https://calm-wind-aaad.cloudflareaccess.com",
         "ACCESS_AUD": "42103c61422cf90442bfb4c66b1f0c4ed66434c73c2771c0bb6282645abfa38f",
         // Public demo stays off in production (/demo/ → 404).
